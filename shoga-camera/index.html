@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>書画カメラ</title>
+<style>
+:root{--bar:#1f2937;--acc:#2563eb;--txt:#f9fafb}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#000;color:var(--txt);font-family:"Hiragino Sans","Yu Gothic",Meiryo,sans-serif;overflow:hidden}
+#app{display:flex;flex-direction:column;height:100%}
+#stage{position:relative;flex:1;overflow:hidden;background:#111;touch-action:none}
+#wrap{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;transform-origin:center}
+video{max-width:100%;max-height:100%;width:100%;height:100%;object-fit:contain}
+#pen{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#msg{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:2rem;font-size:1.4rem;line-height:1.8;pointer-events:none}
+#msg b{font-size:2rem}
+#bar{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;padding:.5rem;background:var(--bar);transition:transform .2s}
+body.hide #bar{display:none}
+button,select{font:inherit;font-size:1rem;padding:.6rem .9rem;border:0;border-radius:.6rem;background:#374151;color:var(--txt);cursor:pointer;min-height:44px}
+button:hover{background:#4b5563}
+button.on{background:var(--acc)}
+.grp{display:flex;gap:.3rem;align-items:center;padding-right:.5rem;border-right:1px solid #4b5563}
+.grp:last-child{border:0}
+label{font-size:.85rem;display:flex;align-items:center;gap:.3rem}
+input[type=range]{width:90px}
+input[type=color]{width:44px;height:44px;border:0;background:none;padding:0}
+#toast{position:fixed;top:1rem;left:50%;transform:translateX(-50%);background:#000a;padding:.5rem 1rem;border-radius:2rem;opacity:0;transition:opacity .3s;pointer-events:none}
+#toast.show{opacity:1}
+#hint{position:fixed;right:.5rem;bottom:.5rem;font-size:.75rem;opacity:.5;pointer-events:none}
+#show{position:fixed;right:.5rem;top:.5rem;z-index:5;opacity:.35;display:none}
+body.hide #show{display:block}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="stage">
+    <div id="wrap"><video id="v" autoplay playsinline muted></video></div>
+    <canvas id="pen"></canvas>
+    <div id="msg"><b>📷 書画カメラ</b>「カメラ開始」を押してください<br><small>初回はカメラの使用を「許可」してください</small></div>
+  </div>
+  <div id="bar">
+    <div class="grp">
+      <button id="start" class="on">▶ カメラ開始</button>
+      <select id="dev" title="カメラ選択"></select>
+    </div>
+    <div class="grp">
+      <button id="freeze" title="Space">⏸ 静止</button>
+      <button id="zin" title="+">＋</button><button id="zout" title="-">－</button>
+      <button id="rot" title="R">⟳ 回転</button>
+      <button id="flip" title="F">⇋ 反転</button>
+      <button id="reset" title="0">リセット</button>
+    </div>
+    <div class="grp">
+      <button id="bw" title="B">白黒くっきり</button>
+      <label>明るさ<input id="br" type="range" min="50" max="170" value="100"></label>
+      <label>コントラスト<input id="ct" type="range" min="50" max="220" value="100"></label>
+    </div>
+    <div class="grp">
+      <button id="penBtn" title="P">✏ ペン</button>
+      <input id="col" type="color" value="#ef4444" title="ペンの色">
+      <label>太さ<input id="wd" type="range" min="2" max="24" value="6"></label>
+      <button id="undo" title="Ctrl+Z">↩</button>
+      <button id="clr">全消し</button>
+    </div>
+    <div class="grp">
+      <button id="snap" title="S">📸 保存</button>
+      <button id="full" title="Enter">⛶ 全画面</button>
+      <button id="hideBtn" title="H">バー隠す</button>
+    </div>
+  </div>
+</div>
+<button id="show">☰</button>
+<div id="toast"></div>
+<div id="hint">Space:静止 +/-:拡大 R:回転 P:ペン S:保存 H:バー</div>
+<script>
+const $=id=>document.getElementById(id);
+const v=$('v'),wrap=$('wrap'),pen=$('pen'),ctx=pen.getContext('2d'),stage=$('stage');
+const st={stream:null,zoom:1,x:0,y:0,rot:0,flip:false,bw:false,br:100,ct:100,penOn:false,strokes:[]};
+let toastT;
+function toast(t){const e=$('toast');e.textContent=t;e.classList.add('show');clearTimeout(toastT);toastT=setTimeout(()=>e.classList.remove('show'),1400)}
+
+function filterStr(){return `${st.bw?'grayscale(1) ':''}brightness(${st.br}%) contrast(${st.bw?Math.max(st.ct,160):st.ct}%)`}
+function apply(){
+  wrap.style.transform=`translate(${st.x}px,${st.y}px) scale(${st.zoom}) rotate(${st.rot}deg) scaleX(${st.flip?-1:1})`;
+  v.style.filter=filterStr();
+  $('bw').classList.toggle('on',st.bw);
+}
+function reset(){st.zoom=1;st.x=st.y=0;st.rot=0;st.flip=false;st.bw=false;st.br=st.ct=100;$('br').value=$('ct').value=100;apply()}
+
+/* ---- camera ---- */
+async function listDevices(){
+  const ds=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==='videoinput');
+  const sel=$('dev'),cur=sel.value;sel.innerHTML='';
+  ds.forEach((d,i)=>{const o=document.createElement('option');o.value=d.deviceId;o.textContent=d.label||`カメラ${i+1}`;sel.appendChild(o)});
+  if(cur)sel.value=cur;
+}
+async function startCam(id){
+  if(!navigator.mediaDevices?.getUserMedia){toast('このブラウザ/接続ではカメラを使えません（https が必要）');return}
+  stopCam();
+  try{
+    const c={video:{width:{ideal:1920},height:{ideal:1080},...(id?{deviceId:{exact:id}}:{})},audio:false};
+    st.stream=await navigator.mediaDevices.getUserMedia(c);
+    v.srcObject=st.stream;await v.play();
+    $('msg').style.display='none';
+    $('start').textContent='■ カメラ停止';$('start').classList.remove('on');
+    await listDevices();
+    const t=st.stream.getVideoTracks()[0];$('dev').value=t.getSettings().deviceId||'';
+    try{await t.applyConstraints({advanced:[{focusMode:'continuous'}]})}catch(e){}
+  }catch(e){
+    $('msg').style.display='flex';
+    $('msg').innerHTML='<b>⚠ カメラを開けません</b>ブラウザのカメラ許可を確認してください<br><small>'+e.name+'</small>';
+  }
+}
+function stopCam(){
+  st.stream?.getTracks().forEach(t=>t.stop());st.stream=null;v.srcObject=null;
+  $('start').textContent='▶ カメラ開始';$('start').classList.add('on');
+  $('freeze').classList.remove('on');$('freeze').textContent='⏸ 静止';
+}
+$('start').onclick=()=>st.stream?stopCam():startCam($('dev').value);
+$('dev').onchange=()=>startCam($('dev').value);
+navigator.mediaDevices?.addEventListener?.('devicechange',listDevices);
+
+/* ---- controls ---- */
+function freeze(){
+  if(!st.stream)return;
+  if(v.paused){v.play();$('freeze').classList.remove('on');$('freeze').textContent='⏸ 静止'}
+  else{v.pause();$('freeze').classList.add('on');$('freeze').textContent='▶ 再開'}
+}
+const zoom=d=>{st.zoom=Math.min(8,Math.max(1,st.zoom*d));if(st.zoom===1){st.x=st.y=0}apply()};
+$('freeze').onclick=freeze;
+$('zin').onclick=()=>zoom(1.25);$('zout').onclick=()=>zoom(.8);
+$('rot').onclick=()=>{st.rot=(st.rot+90)%360;apply()};
+$('flip').onclick=()=>{st.flip=!st.flip;apply()};
+$('reset').onclick=reset;
+$('bw').onclick=()=>{st.bw=!st.bw;apply()};
+$('br').oninput=e=>{st.br=+e.target.value;apply()};
+$('ct').oninput=e=>{st.ct=+e.target.value;apply()};
+$('full').onclick=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen?.();
+$('hideBtn').onclick=()=>{document.body.classList.add('hide');resizePen()};
+$('show').onclick=()=>{document.body.classList.remove('hide');resizePen()};
+stage.addEventListener('wheel',e=>{e.preventDefault();zoom(e.deltaY<0?1.1:.9)},{passive:false});
+
+/* ---- pan (pen off) / draw (pen on) ---- */
+function resizePen(){
+  const r=stage.getBoundingClientRect(),d=devicePixelRatio||1;
+  pen.width=r.width*d;pen.height=r.height*d;redraw();
+}
+function redraw(){
+  const d=devicePixelRatio||1;ctx.clearRect(0,0,pen.width,pen.height);
+  ctx.lineCap=ctx.lineJoin='round';
+  for(const s of st.strokes){
+    ctx.strokeStyle=s.c;ctx.lineWidth=s.w*d;ctx.beginPath();
+    s.p.forEach(([x,y],i)=>i?ctx.lineTo(x*d,y*d):ctx.moveTo(x*d,y*d));
+    if(s.p.length===1)ctx.lineTo(s.p[0][0]*d+.1,s.p[0][1]*d);
+    ctx.stroke();
+  }
+}
+addEventListener('resize',resizePen);
+$('penBtn').onclick=togglePen;
+function togglePen(){st.penOn=!st.penOn;$('penBtn').classList.toggle('on',st.penOn);stage.style.cursor=st.penOn?'crosshair':'grab';toast(st.penOn?'ペン：書き込みモード':'移動モード（ドラッグで動かす）')}
+$('undo').onclick=()=>{st.strokes.pop();redraw()};
+$('clr').onclick=()=>{st.strokes=[];redraw()};
+let cur=null,pan=null;
+stage.addEventListener('pointerdown',e=>{
+  stage.setPointerCapture(e.pointerId);
+  const r=stage.getBoundingClientRect();
+  if(st.penOn){cur={c:$('col').value,w:+$('wd').value,p:[[e.clientX-r.left,e.clientY-r.top]]};st.strokes.push(cur);redraw()}
+  else if(st.zoom>1){pan={x:e.clientX-st.x,y:e.clientY-st.y}}
+});
+stage.addEventListener('pointermove',e=>{
+  const r=stage.getBoundingClientRect();
+  if(cur){cur.p.push([e.clientX-r.left,e.clientY-r.top]);redraw()}
+  else if(pan){st.x=e.clientX-pan.x;st.y=e.clientY-pan.y;apply()}
+});
+['pointerup','pointercancel'].forEach(t=>stage.addEventListener(t,()=>{cur=pan=null}));
+
+/* ---- snapshot ---- */
+$('snap').onclick=()=>{
+  if(!v.videoWidth){toast('カメラが動いていません');return}
+  const w=v.videoWidth,h=v.videoHeight,rot=st.rot%180!==0;
+  const c=document.createElement('canvas');c.width=rot?h:w;c.height=rot?w:h;
+  const g=c.getContext('2d');g.filter=filterStr();
+  g.translate(c.width/2,c.height/2);g.rotate(st.rot*Math.PI/180);g.scale(st.flip?-1:1,1);
+  g.drawImage(v,-w/2,-h/2,w,h);
+  c.toBlob(b=>{const a=document.createElement('a');a.href=URL.createObjectURL(b);
+    const n=new Date(),p=x=>String(x).padStart(2,'0');
+    a.download=`shoga_${n.getFullYear()}${p(n.getMonth()+1)}${p(n.getDate())}_${p(n.getHours())}${p(n.getMinutes())}${p(n.getSeconds())}.png`;
+    a.click();toast('画像を保存しました（書き込みは含みません）')},'image/png');
+};
+
+/* ---- keys ---- */
+addEventListener('keydown',e=>{
+  if(e.target.tagName==='SELECT')return;
+  const k=e.key.toLowerCase();
+  if(e.ctrlKey&&k==='z'){$('undo').click();return}
+  if(k===' '){e.preventDefault();freeze()}
+  else if(k==='+'||k==='='||k==='arrowup')zoom(1.25);
+  else if(k==='-'||k==='arrowdown')zoom(.8);
+  else if(k==='r')$('rot').click();
+  else if(k==='f')$('flip').click();
+  else if(k==='b')$('bw').click();
+  else if(k==='p')togglePen();
+  else if(k==='s')$('snap').click();
+  else if(k==='0')reset();
+  else if(k==='h')document.body.classList.toggle('hide'),resizePen();
+  else if(k==='enter')$('full').click();
+});
+stage.style.cursor='grab';apply();resizePen();
+</script>
+</body>
+</html>
